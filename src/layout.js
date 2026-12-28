@@ -92,6 +92,13 @@ export function buildSheetPlan({
     grid = [toGridSize(columns), toGridSize(rows)];
   } else {
     grid = getAutoGrid(photoCount, availableWidth / availableHeight);
+    if ((grid[0] - 1) * gap >= availableWidth || (grid[1] - 1) * gap >= availableHeight) {
+      // A positive cell must leave strictly fewer gaps than availableSize / gap.
+      const maxColumns = Math.ceil(availableWidth / gap);
+      const maxRows = Math.ceil(availableHeight / gap);
+      const columns = Math.min(maxColumns, Math.max(grid[0], Math.ceil(photoCount / maxRows)));
+      grid = [columns, Math.ceil(photoCount / columns)];
+    }
   }
 
   const [columnCount, rowCount] = grid;
@@ -172,16 +179,29 @@ export function fitSheetPlanToPixels(plan, maxPixels) {
   };
 }
 
-export function getCutMarkSegments(cells, length) {
-  return cells.flatMap(({ x, y, width, height }) => {
+export function getCutMarkSegments(cells, length, touchingColumns = 0) {
+  return cells.flatMap(({ x, y, width, height }, index) => {
     const right = x + width;
     const bottom = y + height;
-    return [
-      [x - length, y, x, y], [x, y - length, x, y],
-      [right, y, right + length, y], [right, y - length, right, y],
-      [x - length, bottom, x, bottom], [x, bottom, x, bottom + length],
-      [right, bottom, right + length, bottom], [right, bottom, right, bottom + length]
-    ];
+    const marks = [];
+    // At a shared corner, a stroke must clear both cells along its path.
+    const last = index === cells.length - 1;
+    const leftEdge = !touchingColumns || index % touchingColumns === 0;
+    const rightEdge = !touchingColumns || (index + 1) % touchingColumns === 0;
+    if (leftEdge) {
+      marks.push([x - length, y, x, y], [x - length, bottom, x, bottom]);
+    }
+    if (rightEdge || (last && index < touchingColumns)) marks.push([right, y, right + length, y]);
+    if (rightEdge || last) marks.push([right, bottom, right + length, bottom]);
+    if (!touchingColumns || index < touchingColumns) {
+      marks.push([x, y - length, x, y], [right, y - length, right, y]);
+    }
+    const below = index + touchingColumns;
+    if (!touchingColumns || below >= cells.length) {
+      if (leftEdge || below > cells.length) marks.push([x, bottom, x, bottom + length]);
+      marks.push([right, bottom, right, bottom + length]);
+    }
+    return marks;
   });
 }
 
@@ -215,6 +235,7 @@ function getFittingCellCount(availableSize, cellSize, gap) {
 }
 
 function toGridSize(value) {
-  const size = Math.trunc(Number(value));
-  return Number.isFinite(size) ? size : 0;
+  const size = Number(value);
+  if (!Number.isInteger(size) || size < 1 || size > 100) throw new Error("INVALID_GRID_SIZE");
+  return size;
 }

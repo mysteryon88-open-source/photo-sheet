@@ -411,6 +411,8 @@ test("single-canvas export rejects A3 at 1200 DPI but still allows A4", () => {
   const canAttempt = exportUtils.canAttemptFullResolutionExport;
 
   assert.ok(canAttempt, "canAttemptFullResolutionExport must be exported");
+  assert.equal(canAttempt({ widthPx: 16000, heightPx: 15000 }), true);
+  assert.equal(canAttempt({ widthPx: 240000001, heightPx: 1 }), false);
   assert.equal(canAttempt({ widthPx: 19_843, heightPx: 14_031 }), false);
   assert.equal(canAttempt({ widthPx: 14_031, heightPx: 9_921 }), true);
 });
@@ -641,4 +643,121 @@ test("setJpegDpi writes 300 DPI into JFIF density fields", () => {
   assert.equal(result[13], 1);
   assert.deepEqual([...result.slice(14, 18)], [0x01, 0x2c, 0x01, 0x2c]);
   assert.equal(jpeg[13], 0);
+});
+
+const sheet = { paper: resolvePaper("10x15", "portrait"), dpi: 300, marginMm: 5, gapMm: 0, photoCount: 1 };
+
+test("custom grid validates both dimensions before making copies", () => {
+  const grid = { ...sheet, gridMode: "custom", columns: 100, rows: 100 };
+  for (const key of ["columns", "rows"]) {
+    for (const value of [101, 1.5, 0, -1, NaN, Infinity]) {
+      assert.throws(() => buildSheetPlan({ ...grid, [key]: value }), /INVALID_GRID_SIZE/);
+    }
+  }
+  assert.equal(buildSheetPlan(grid).cells.length, 10000);
+});
+
+test("automatic layout falls back when gaps consume the preferred grid", () => {
+  for (const orientation of ["portrait", "landscape"]) {
+    const options = { ...sheet, gridMode: "auto", paper: resolvePaper("10x15", orientation), marginMm: 30, gapMm: 20 };
+    const plan = buildSheetPlan({ ...options, photoCount: 9 });
+    assert.equal(plan.cells.length, 9);
+    assert.ok(plan.cells.every(cell => cell.width > 0 && cell.height > 0));
+    assert.throws(() => buildSheetPlan({ ...options, photoCount: 11 }), /CELLS_DO_NOT_FIT/);
+  }
+  assert.equal(buildSheetPlan({ ...sheet, gridMode: "auto", photoCount: 9 }).columns, 3);
+});
+
+test("touching photos only have cut marks outside the sheet of photos", () => {
+  const cells = [0, 1, 2, 3].map(i => ({ x: i % 2 * 10, y: i < 2 ? 0 : 10, width: 10, height: 10 }));
+  const marks = getCutMarkSegments(cells, 2, 2);
+  assert.ok(marks.some(([x]) => x < 0));
+  assert.ok(marks.some(([, , , y]) => y > 20));
+  for (const [x, y, endX, endY] of marks) {
+    assert.ok(endX <= 0 || x >= 20 || endY <= 0 || y >= 20);
+  }
+});
+
+test("incomplete rows keep safe outward marks while avoiding adjacent edges", () => {
+  const cells = [{ x: 5, y: 5 }, { x: 50, y: 5 }, { x: 5, y: 75 }]
+    .map(cell => ({ ...cell, width: 45, height: 70 }));
+  const marks = getCutMarkSegments(cells, 2, 2);
+  assert.ok(marks.some(([x, y, endX]) => x === 50 && y === 145 && endX === 52));
+  assert.ok(marks.some(([x, y, , endY]) => x === 95 && y === 75 && endY === 77));
+  assert.ok(!marks.some(([x, y]) => x === 50 && y === 75));
+});
+
+test("pending headers cannot start a decode after cancellation or budget rejection", async () => {
+  for (const cancel of [true, false]) {
+    const decoded = [];
+    let cancelled = false;
+    const pending = photoUtils.loadPhotosWithLimit(cancel ? [1] : [11, 1], n => decoded.push(n), {
+      maxPixelCount: 10, getPixelCount: async n => n, isCancelled: () => cancelled
+    });
+    cancelled = cancel;
+    const results = await pending;
+    assert.deepEqual(decoded, []);
+    assert.deepEqual(results.map(r => r.status), cancel ? ["cancelled"] : ["rejected", "cancelled"]);
+  }
+});
+
+test("print resources survive success and are released on error, next attempt and afterprint", async t => {
+  const style = new Map();
+  const events = new EventTarget();
+  const page = {};
+  const revoked = [];
+  let failure;
+  const image = {
+    set src(url) { this.url = url; if (failure === "setup") throw Error(failure); },
+    removeAttribute() { delete this.url; },
+    async decode() { if (failure === "decode") throw Error(failure); }
+  };
+  globalThis.document = { documentElement: { style: { setProperty: style.set.bind(style), removeProperty: style.delete.bind(style) } } };
+  globalThis.window = Object.assign(events, { print() { if (failure === "print") throw Error(failure); } });
+  t.after(() => { delete globalThis.window; delete globalThis.document; });
+  const revoke = URL.revokeObjectURL;
+  t.mock.method(URL, "revokeObjectURL", url => { revoked.push(url); revoke(url); });
+  const controller = exportUtils.createPrintController(image, page);
+  const print = () => controller.print(new Blob(), { paperWidthMm: 100, paperHeightMm: 150 });
+  function cleaned() {
+    assert.equal(image.url, undefined);
+    assert.equal(page.textContent, "");
+    assert.equal(style.size, 0);
+  }
+  for (failure of ["setup", "decode", "print"]) {
+    const count = revoked.length;
+    await assert.rejects(print(), new RegExp(failure));
+    cleaned();
+    assert.equal(revoked.length, count + 1);
+  }
+  failure = null;
+  await print();
+  const first = image.url;
+  assert.ok(first && !revoked.includes(first));
+  assert.equal(style.get("--print-width"), "100mm");
+  assert.match(page.textContent, /100mm 150mm/);
+  await print();
+  assert.equal(revoked.at(-1), first);
+  const second = image.url;
+  events.dispatchEvent(new Event("afterprint"));
+  cleaned();
+  assert.equal(revoked.at(-1), second);
+  await print();
+  controller.cleanup();
+  cleaned();
+  assert.equal(new Set(revoked).size, 6);
+});
+
+test("permitted print and save errors do not claim a hard size rejection", () => {
+  for (const widthPx of [100, 8000, 8001, 30000]) {
+    const plan = { widthPx, heightPx: 8000, dpi: 600 };
+    assert.equal(exportUtils.getExportFailureDetails(plan, "print").key, "printFailed");
+    assert.equal(exportUtils.getExportFailureDetails(plan).key, "exportFailed");
+    for (const operation of ["save", "print"]) {
+      const { values } = exportUtils.getExportFailureDetails(plan, operation);
+      assert.equal(values.recommendedDpi, widthPx > 8000 ? 300 : undefined);
+      if (widthPx > 8000) assert.ok(Number(values.memoryGb) > 0);
+    }
+  }
+  assert.equal(exportUtils.getExportFailureDetails({ widthPx: 30001, heightPx: 8000 }, "print").key, "outputTooLarge");
 });

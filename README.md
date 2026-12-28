@@ -17,6 +17,7 @@ Create print-ready photo sheets directly in your browser. Arrange images, choose
 - Adds optional crop marks.
 - Exports print-ready PNG, JPG, and single-page PDF files with the selected physical size and DPI.
 - Prints directly from the browser.
+- On narrow screens, **View sheet ↓** brings the preview into view and moves keyboard focus to it.
 
 ## Quick start
 
@@ -39,12 +40,21 @@ With one selected image, a custom grid fills every cell with a copy of that imag
 
 ### Keyboard controls
 
-- `Left` / `Right` — select the previous or next photo.
+- `Tab` / `Shift` + `Tab` — select the next or previous cell while the sheet has focus.
+- Arrow keys — move the crop in Cover mode.
 - `Alt` + `Left` / `Right` — move the selected photo.
 - `Shift` + `F10` — open the context menu.
-- `Escape` — close the context menu.
+- `Escape` — close the context menu and return focus to the sheet.
+
+## Tests
+
+Run `npm test` to check the offline bundle and run the unit tests. For the separate offline browser checks, run `node tests/browser.mjs` with Chrome installed and the `playwright` package available to Node.
+
+The browser checks inspect the PNG from the download link in memory, including its dimensions, density and both photo copies. Run `node tests/browser.mjs --download` to also let Chrome write the file and compare the completed download byte for byte. This reads the browser’s file directly and avoids a second copy. Slow storage can delay the disk check after the sheet is ready.
 
 ## Limits
 
 - PDF export currently creates one page.
+- Up to three photos decode at once. A new selection waits for any running decodes to finish and skips the remaining photos in the previous queue.
+- Above 240 megapixels the preview stays editable. Lower the DPI or select a smaller paper size to enable saving and printing.
 - Very large paper and DPI combinations use a reduced-resolution preview while saving and printing still render at the selected DPI. Full-resolution output can take longer or fail if the browser runs out of memory.

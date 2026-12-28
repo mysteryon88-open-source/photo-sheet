@@ -21,6 +21,7 @@ export async function loadPhotosWithLimit(files, decoder, {
       try {
         if (getPixelCount) {
           const pixelCount = Number(await getPixelCount(items[index]));
+          if (isCancelled() || pixelBudgetExceeded) return;
           if (!Number.isFinite(pixelCount) || pixelCount <= 0) throw new Error("IMAGE_DIMENSIONS_UNAVAILABLE");
           if (reservedPixelCount + pixelCount > Number(maxPixelCount)) {
             pixelBudgetExceeded = true;

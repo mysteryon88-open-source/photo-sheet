@@ -8,13 +8,14 @@ export function canAttemptFullResolutionExport(plan) {
   return Number(plan.widthPx) * Number(plan.heightPx) <= MAX_SINGLE_CANVAS_PIXELS;
 }
 
-export function getExportFailureDetails(plan) {
+export function getExportFailureDetails(plan, operation = "save") {
   const width = Number(plan.widthPx);
   const height = Number(plan.heightPx);
   const pixelCount = width * height;
+  const key = operation === "print" ? "printFailed" : "exportFailed";
   if (pixelCount > LARGE_OUTPUT_PIXELS) {
     return {
-      key: "outputTooLarge",
+      key: canAttemptFullResolutionExport(plan) ? key : "outputTooLarge",
       values: {
         width,
         height,
@@ -23,7 +24,7 @@ export function getExportFailureDetails(plan) {
       }
     };
   }
-  return { key: "exportFailed", values: { width, height } };
+  return { key, values: { width, height } };
 }
 
 export async function canvasToPng(canvas, dpi) {
@@ -60,19 +61,26 @@ export function createPrintController(image, pageStyle) {
     currentUrl = null;
     image.removeAttribute("src");
     pageStyle.textContent = "";
+    document.documentElement.style.removeProperty("--print-width");
+    document.documentElement.style.removeProperty("--print-height");
   };
   window.addEventListener("afterprint", cleanup);
 
   return {
     async print(blob, plan) {
       cleanup();
-      currentUrl = URL.createObjectURL(blob);
-      image.src = currentUrl;
-      await image.decode();
-      document.documentElement.style.setProperty("--print-width", `${plan.paperWidthMm}mm`);
-      document.documentElement.style.setProperty("--print-height", `${plan.paperHeightMm}mm`);
-      pageStyle.textContent = `@page { size: ${plan.paperWidthMm}mm ${plan.paperHeightMm}mm; margin: 0; }`;
-      window.print();
+      try {
+        currentUrl = URL.createObjectURL(blob);
+        image.src = currentUrl;
+        await image.decode();
+        document.documentElement.style.setProperty("--print-width", `${plan.paperWidthMm}mm`);
+        document.documentElement.style.setProperty("--print-height", `${plan.paperHeightMm}mm`);
+        pageStyle.textContent = `@page { size: ${plan.paperWidthMm}mm ${plan.paperHeightMm}mm; margin: 0; }`;
+        window.print();
+      } catch (error) {
+        cleanup();
+        throw error;
+      }
     },
     cleanup
   };

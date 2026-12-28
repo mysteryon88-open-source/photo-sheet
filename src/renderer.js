@@ -95,7 +95,7 @@ function drawMarks(context, plan) {
   context.strokeStyle = "#111111";
   context.lineWidth = Math.max(1, 0.15 * plan.scale);
   context.beginPath();
-  for (const [x1, y1, x2, y2] of getCutMarkSegments(plan.cells, length)) {
+  for (const [x1, y1, x2, y2] of getCutMarkSegments(plan.cells, length, plan.gapMm === 0 ? plan.columns : 0)) {
     context.moveTo(x1, y1);
     context.lineTo(x2, y2);
   }

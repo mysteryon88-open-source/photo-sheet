@@ -1,6 +1,6 @@
 import { canAttemptFullResolutionExport, canvasToJpeg, canvasToPdfBlob, canvasToPng, createPrintController, downloadBlob, getExportFailureDetails } from "./export.js";
 import { translate } from "./i18n.js";
-import { buildSheetPlan, fitSheetPlanToPixels, getPhotoIndexFromViewportPoint, resolvePaper } from "./layout.js";
+import { buildSheetPlan, fitSheetPlanToPixels, resolvePaper } from "./layout.js";
 import { createPhoto, disposePhotos, editPhoto, getImageFilePixelCount, getTotalPhotoPixels, loadPhotosWithLimit, snapshotPhotosForRender } from "./photos.js";
 import { getPhotoGeometry, getPhotoImageCell, renderCropPreview, renderSheet } from "./renderer.js";
 
@@ -79,7 +79,8 @@ let loadVersion = 0;
 let fileInputMode = "replace";
 let statusState = { key: null, values: {} };
 let outputBusy = false;
-let overflowCapacity = 0;
+let loading = false;
+let activeBatch = null;
 let cancelPhotoDrag = () => {};
 
 elements.cropReset.innerHTML = photoToolIcons.cropReset;
@@ -112,6 +113,10 @@ function bindEvents() {
   elements.theme.addEventListener("click", () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
   document.addEventListener("keydown", event => {
     if (event.key === "Escape" && !elements.photoMenu.hidden) closePhotoMenu();
+  });
+  byId("goToSheet").addEventListener("click", () => {
+    elements.previewStage.focus({ preventScroll: true });
+    elements.previewStage.scrollIntoView({ block: "center" });
   });
   bindCanvasReorder();
 
@@ -245,7 +250,7 @@ function bindRange(slider, numberInput) {
   numberInput.addEventListener("change", () => {
     const value = apply(numberInput.value || slider.value);
     slider.value = String(value);
-    numberInput.value = String(value);
+    numberInput.value = slider.value;
     scheduleRender();
   });
 }
@@ -253,19 +258,25 @@ function bindRange(slider, numberInput) {
 async function loadPhotos(files, mode) {
   cancelPhotoDrag();
   if (outputBusy) return;
-  const version = ++loadVersion;
   const accepted = files.filter(isSupportedImage);
   if (accepted.length < 1 || accepted.length !== files.length) {
     showStatus("needPhotos");
     return;
   }
 
+  const version = ++loadVersion;
+  loading = true;
   clearTimeout(renderTimer);
   closePhotoMenu();
   renderVersion++;
   disableExports();
   showStatus("loadingProgress", { completed: 0, total: accepted.length });
-  const results = await loadPhotosWithLimit(accepted, createPhoto, {
+  // Native decodes cannot be cancelled. Drain them before starting the latest choice.
+  if (activeBatch) {
+    await activeBatch;
+    if (version !== loadVersion) return;
+  }
+  activeBatch = loadPhotosWithLimit(accepted, createPhoto, {
     concurrency: PHOTO_LOAD_CONCURRENCY,
     isCancelled: () => version !== loadVersion,
     getPixelCount: getImageFilePixelCount,
@@ -275,21 +286,19 @@ async function loadPhotos(files, mode) {
       if (version === loadVersion) showStatus("loadingProgress", { completed, total });
     }
   });
+  const results = await activeBatch;
+  activeBatch = null;
   const loaded = results.filter(result => result.status === "fulfilled").map(result => result.value);
   if (version !== loadVersion) {
     disposePhotos(loaded);
     return;
   }
-  if (results.some(result => result.status === "rejected" && result.reason?.message === "PHOTO_MEMORY_LIMIT")) {
-    disposePhotos(loaded);
-    if (photos.length > 0) await renderSelection();
-    showStatus("photoMemoryLimit");
-    return;
-  }
+  loading = false;
   if (results.some(result => result.status === "rejected")) {
     disposePhotos(loaded);
-    if (photos.length > 0) await renderSelection();
-    showStatus("error");
+    const notice = results.some(result => result.reason?.message === "PHOTO_MEMORY_LIMIT") ? "photoMemoryLimit" : "error";
+    if (photos.length === 0) showStatus(notice);
+    else await renderSelection(false, notice);
     return;
   }
 
@@ -345,13 +354,14 @@ function syncCropControls() {
   elements.cropReset.disabled = outputBusy;
 }
 
-function getCanvasPhotoIndex(event) {
-  if (elements.canvas.hidden || !lastPreviewPlan) return -1;
-  return getPhotoIndexFromViewportPoint(
-    lastPreviewPlan.cells,
-    elements.canvas.getBoundingClientRect(),
-    elements.canvas,
-    { x: event.clientX, y: event.clientY }
+function hitCell(event) {
+  const canvas = elements.canvas;
+  if (canvas.hidden || !lastPreviewPlan || !canvas.clientWidth || !canvas.clientHeight) return null;
+  const bounds = canvas.getBoundingClientRect();
+  const x = (event.clientX - bounds.left - canvas.clientLeft) * canvas.width / canvas.clientWidth;
+  const y = (event.clientY - bounds.top - canvas.clientTop) * canvas.height / canvas.clientHeight;
+  return lastPreviewPlan.cells.find(cell =>
+    x >= cell.x && x <= cell.x + cell.width && y >= cell.y && y <= cell.y + cell.height
   );
 }
 
@@ -431,15 +441,6 @@ function bindCanvasReorder() {
       scheduleRender({ keepPreviewPlan: true });
     }
   }, { passive: false });
-
-  function hitCell(event) {
-    if (elements.canvas.hidden) return null;
-    return lastPreviewPlan?.cells.find(cell => {
-      const rect = getCellViewportRect(cell);
-      return event.clientX >= rect.left && event.clientX <= rect.left + rect.width &&
-        event.clientY >= rect.top && event.clientY <= rect.top + rect.height;
-    });
-  }
 
   cancelPhotoDrag = () => {
     const previous = drag;
@@ -562,22 +563,53 @@ function applySelectedPhotoAction(action) {
 function openPhotoMenu(event) {
   cancelPhotoDrag();
   if (outputBusy) return;
-  const photoIndex = event.type === "keydown" ? (photos.length > 0 ? selectedPhotoIndex : -1) : getCanvasPhotoIndex(event);
+  const keyboard = event.type === "keydown";
+  const cell = keyboard ? lastPreviewPlan?.cells[selectedCellIndex] : hitCell(event);
+  const photoIndex = cell?.photoIndex ?? (keyboard && photos.length ? selectedPhotoIndex : -1);
   event.preventDefault();
   if (photoIndex >= 0) {
+    if (cell) selectedCellIndex = lastPreviewPlan.cells.indexOf(cell);
     selectedPhotoIndex = photoIndex;
     syncPhotoControls();
   }
   renderPhotoMenu(photoIndex);
   elements.photoMenu.hidden = false;
-  const cellBounds = getPhotoCellViewportRect(photoIndex);
-  const stageBounds = elements.previewStage.getBoundingClientRect();
-  const hasPointerPosition = Number.isFinite(event.clientX) && event.clientX > 0;
-  const left = hasPointerPosition ? event.clientX : cellBounds?.left ?? stageBounds.left + 10;
-  const top = hasPointerPosition ? event.clientY : cellBounds ? cellBounds.top + cellBounds.height : stageBounds.top + 10;
-  elements.photoMenu.style.left = `${Math.max(10, Math.min(left, window.innerWidth - elements.photoMenu.offsetWidth - 10))}px`;
-  elements.photoMenu.style.top = `${Math.max(10, Math.min(top, window.innerHeight - elements.photoMenu.offsetHeight - 10))}px`;
-  if (event.type === "keydown") elements.photoMenu.querySelector("button")?.focus({ preventScroll: true });
+  const stage = elements.previewStage.getBoundingClientRect();
+  const anchor = cell ? elements.selectionOutline.getBoundingClientRect()
+    : new DOMRect(keyboard ? stage.left : event.clientX, keyboard ? stage.top : event.clientY, 0, 0);
+  positionPhotoMenu(anchor);
+  if (keyboard) elements.photoMenu.querySelector("button")?.focus({ preventScroll: true });
+}
+
+function positionPhotoMenu(anchor) {
+  const menu = elements.photoMenu;
+  const output = elements.saveFile.parentElement.getBoundingClientRect();
+  const gap = 10;
+  const { width, height } = menu.getBoundingClientRect();
+  const positions = (values, limit) => [
+    ...values.map(value => Math.max(gap, Math.min(value, limit - gap))), 0, limit
+  ];
+  const overlap = (left, top, rect) =>
+    Math.max(0, Math.min(left + width, rect.right) - Math.max(left, rect.left)) *
+    Math.max(0, Math.min(top + height, rect.bottom) - Math.max(top, rect.top));
+
+  // Try the edges of both obstacles. In cramped windows minimize covered area.
+  let best;
+  const xs = [anchor.left, anchor.right + gap, anchor.left - width - gap, output.right + gap, output.left - width - gap];
+  const ys = [anchor.top, anchor.bottom + gap, anchor.top - height - gap, output.top - height - gap, output.bottom + gap];
+  const tops = positions(ys, window.innerHeight - height);
+  for (const left of positions(xs, window.innerWidth - width)) {
+    for (const top of tops) {
+      const area = overlap(left, top, anchor) + overlap(left, top, output);
+      const distance = Math.hypot(left - anchor.left, top - anchor.top);
+      if (!best || area < best.area || (area === best.area && distance < best.distance)) {
+        best = { left, top, area, distance };
+      }
+    }
+  }
+  menu.style.left = `${best.left}px`;
+  menu.style.top = `${best.top}px`;
+  menu.scrollTop = 0;
 }
 
 function renderPhotoMenu(photoIndex) {
@@ -610,6 +642,7 @@ function renderPhotoMenu(photoIndex) {
 }
 
 function closePhotoMenu() {
+  if (elements.photoMenu.contains(document.activeElement)) elements.previewStage.focus({ preventScroll: true });
   elements.photoMenu.hidden = true;
 }
 
@@ -617,6 +650,7 @@ function clearPhotos() {
   cancelPhotoDrag();
   if (outputBusy) return;
   loadVersion++;
+  loading = false;
   clearTimeout(renderTimer);
   renderVersion++;
   disposePhotos(photos);
@@ -676,7 +710,7 @@ function scheduleRender({ keepPreviewPlan = false } = {}) {
   cancelPhotoDrag();
   clearTimeout(renderTimer);
   closePhotoMenu();
-  if (photos.length === 0) return;
+  if (loading || photos.length === 0) return;
   renderVersion++;
   disableExports(keepPreviewPlan);
   showStatus("processing");
@@ -686,9 +720,9 @@ function scheduleRender({ keepPreviewPlan = false } = {}) {
   }, RENDER_DELAY_MS);
 }
 
-async function renderSelection(keepPreviewPlan = false) {
+async function renderSelection(keepPreviewPlan = false, notice = null) {
   cancelPhotoDrag();
-  if (photos.length === 0) return;
+  if (loading || photos.length === 0) return;
   const version = ++renderVersion;
   let plan;
   disableExports(keepPreviewPlan);
@@ -704,15 +738,19 @@ async function renderSelection(keepPreviewPlan = false) {
     if (version !== renderVersion) return;
 
     const hasOverflow = plan.overflowCount > 0;
+    const tooLarge = !canAttemptFullResolutionExport(plan);
     lastPlan = hasOverflow ? null : plan;
     lastPreviewPlan = previewPlan;
     elements.canvas.hidden = false;
     elements.emptyPreview.hidden = true;
     syncPhotoControls();
-    elements.saveFile.disabled = hasOverflow;
-    elements.print.disabled = hasOverflow;
-    if (hasOverflow) {
+    syncOutputButtons();
+    if (notice) {
+      showStatus(notice);
+    } else if (hasOverflow) {
       showStatus("gridTooSmall", { selected: photos.length, capacity: plan.cells.length });
+    } else if (tooLarge) {
+      showExportFailure(plan);
     } else {
       showPlanReady(plan);
     }
@@ -750,7 +788,7 @@ function buildFilename(plan) {
 }
 
 async function saveSelectedFile() {
-  if (!lastPlan || outputBusy) return;
+  if (!canOutput()) return;
   const plan = lastPlan;
   const filename = buildFilename(plan);
   const format = elements.exportFormat.value;
@@ -771,19 +809,20 @@ async function saveSelectedFile() {
 }
 
 async function printSheet() {
-  if (!lastPlan || outputBusy) return;
+  if (!canOutput()) return;
   const plan = lastPlan;
   const photosSnapshot = snapshotPhotosForRender(photos);
   const drawCutMarks = elements.cutMarks.checked;
   setOutputBusy(true);
   try {
+    printController.cleanup();
     showStatus("processing");
     await new Promise(resolve => requestAnimationFrame(resolve));
     const png = await createOutputBlob("png", plan, photosSnapshot, drawCutMarks);
     await printController.print(png, plan);
     showPlanReady(plan);
   } catch {
-    showExportFailure(plan);
+    showExportFailure(plan, "print");
   } finally {
     setOutputBusy(false);
   }
@@ -813,17 +852,24 @@ function showPlanReady(plan) {
   });
 }
 
-function showExportFailure(plan) {
-  const failure = getExportFailureDetails(plan);
+function showExportFailure(plan, operation) {
+  const failure = getExportFailureDetails(plan, operation);
   showStatus(failure.key, failure.values);
+}
+
+function canOutput() {
+  return !loading && !outputBusy && lastPlan !== null && canAttemptFullResolutionExport(lastPlan);
+}
+
+function syncOutputButtons() {
+  elements.saveFile.disabled = elements.print.disabled = !canOutput();
 }
 
 function disableExports(keepPreviewPlan = false) {
   lastPlan = null;
   if (!keepPreviewPlan) lastPreviewPlan = null;
   syncSelectionOutline();
-  elements.saveFile.disabled = true;
-  elements.print.disabled = true;
+  syncOutputButtons();
 }
 
 function setOutputBusy(busy) {
@@ -843,12 +889,16 @@ function setOutputBusy(busy) {
   ];
   for (const control of controls) control.disabled = busy;
   syncCropControls();
-  elements.saveFile.disabled = busy || !lastPlan;
-  elements.print.disabled = busy || !lastPlan;
+  syncOutputButtons();
   elements.previewStage.classList.toggle("output-busy", busy);
 }
 
+function getOverflowCapacity() {
+  return lastPreviewPlan?.overflowCount > 0 ? lastPreviewPlan.cells.length : 0;
+}
+
 function trimPhotosToCapacity() {
+  const overflowCapacity = getOverflowCapacity();
   if (outputBusy || overflowCapacity < 1 || photos.length <= overflowCapacity) return;
   disposePhotos(photos.slice(overflowCapacity));
   photos = photos.slice(0, overflowCapacity);
@@ -860,6 +910,7 @@ function trimPhotosToCapacity() {
 function errorMessageKey(error) {
   return {
     CELLS_DO_NOT_FIT: "cellsDoNotFit",
+    INVALID_GRID_SIZE: "invalidGridSize",
     INVALID_PHOTO_SIZE: "invalidPhotoSize",
     INVALID_PAPER: "invalidPaper"
   }[error?.message] ?? "error";
@@ -892,16 +943,16 @@ function setTheme(nextTheme) {
 
 function showStatus(key, values = {}) {
   statusState = { key, values };
-  overflowCapacity = key === "gridTooSmall" ? Number(values.capacity) || 0 : 0;
   renderStatus();
 }
 
 function renderStatus() {
   const richError = {
     outputTooLarge: ["outputTooLargeTitle", "outputTooLargeDetail"],
+    printFailed: ["printFailedTitle", "printFailedDetail"],
     exportFailed: ["exportFailedTitle", "exportFailedDetail"]
   }[statusState.key];
-  const isError = Boolean(richError) || ["needPhotos", "photoMemoryLimit", "gridTooSmall", "cellsDoNotFit", "invalidPhotoSize", "error"].includes(statusState.key);
+  const isError = Boolean(richError) || ["needPhotos", "photoMemoryLimit", "gridTooSmall", "cellsDoNotFit", "invalidGridSize", "invalidPhotoSize", "error"].includes(statusState.key);
   elements.status.replaceChildren();
   elements.status.classList.toggle("status-rich-error", Boolean(richError));
   if (richError) {
@@ -914,16 +965,20 @@ function renderStatus() {
     const title = document.createElement("strong");
     title.textContent = t(richError[0], statusState.values);
     const detail = document.createElement("span");
-    detail.textContent = t(richError[1], statusState.values);
+    detail.textContent = t(statusState.values.recommendedDpi ? "outputTooLargeDetail" : richError[1], statusState.values);
     copy.append(title, detail);
     elements.status.append(icon, copy);
   } else {
     elements.status.textContent = statusState.key ? t(statusState.key, statusState.values) : "";
+    if (isError && lastPlan && !canAttemptFullResolutionExport(lastPlan)) {
+      elements.status.append(" " + t("outputTooLargeDetail", getExportFailureDetails(lastPlan).values));
+    }
   }
   elements.status.classList.toggle("status-error", isError);
   elements.status.setAttribute("role", isError ? "alert" : "status");
   elements.status.setAttribute("aria-live", isError ? "assertive" : "polite");
-  const canTrim = statusState.key === "gridTooSmall" && overflowCapacity > 0;
+  const overflowCapacity = getOverflowCapacity();
+  const canTrim = overflowCapacity > 0;
   elements.statusActions.hidden = !canTrim;
   elements.trimPhotos.textContent = canTrim ? t("trimPhotos", { capacity: overflowCapacity }) : "";
 }

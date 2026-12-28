@@ -22,6 +22,7 @@ const messages = {
     photoFitContain: "Fit entire photo",
     photoFitCover: "Fill and crop",
     cropTitle: "Crop · Photo #{number}",
+    goToSheet: "View sheet ↓",
     helpTitle: "How to use Photo Sheet",
     helpClose: "Close",
     helpSheetTitle: "Prepare a sheet",
@@ -74,10 +75,13 @@ const messages = {
     gridTooSmall: "Selected: {selected}. Fits: {capacity}.\nDelete extra photos.",
     trimPhotos: "Delete extras (keep {capacity})",
     cellsDoNotFit: "These photo cells do not fit on the selected paper.",
+    invalidGridSize: "Enter whole numbers from 1 to 100 for rows and columns.",
     invalidPhotoSize: "Enter a photo width and height of at least 5 mm.",
     outputTooLargeTitle: "This file is too large for the browser",
     outputTooLargeDetail:
       "A {width} × {height} px canvas needs about {memoryGb} GB before encoding the file. Choose {recommendedDpi} DPI or a smaller paper size.",
+    printFailedTitle: "Could not print the sheet",
+    printFailedDetail: "Try printing again. If the {width} × {height} px sheet is too large, lower the DPI.",
     exportFailedTitle: "The file could not be saved",
     exportFailedDetail:
       "The browser could not create a {width} × {height} px file. Try a lower DPI, another format, or reload the page.",
@@ -111,6 +115,7 @@ const messages = {
     photoFitContain: "Вписать целиком",
     photoFitCover: "Заполнить с обрезкой",
     cropTitle: "Кадрирование · Фото №{number}",
+    goToSheet: "К листу ↓",
     helpTitle: "Как пользоваться Photo Sheet",
     helpClose: "Закрыть",
     helpSheetTitle: "Подготовка листа",
@@ -163,10 +168,13 @@ const messages = {
     gridTooSmall: "Выбрано: {selected}. Помещается: {capacity}.\nУдалите лишние фото.",
     trimPhotos: "Удалить лишние (оставить {capacity})",
     cellsDoNotFit: "Ячейки такого размера не помещаются на выбранной бумаге.",
+    invalidGridSize: "Укажите целое число от 1 до 100 для строк и столбцов.",
     invalidPhotoSize: "Укажите ширину и высоту фотографии не меньше 5 мм.",
     outputTooLargeTitle: "Такой файл слишком большой для браузера",
     outputTooLargeDetail:
       "Холст {width} × {height} px требует около {memoryGb} ГБ ещё до кодирования файла. Выберите {recommendedDpi} DPI или бумагу меньшего формата.",
+    printFailedTitle: "Не удалось напечатать лист",
+    printFailedDetail: "Повторите печать. Если лист {width} × {height} пикселей слишком велик, уменьшите DPI.",
     exportFailedTitle: "Не удалось сохранить файл",
     exportFailedDetail:
       "Браузер не смог создать файл {width} × {height} px. Уменьшите DPI, выберите другой формат или перезагрузите страницу.",
